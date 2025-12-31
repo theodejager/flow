@@ -1,0 +1,5 @@
+
+{
+  "name": "Chromatic Flow",
+  "description": "A high-performance, interactive fluid simulation built with React and Canvas, featuring realistic Navier-Stokes physics, vibrant color advection, and responsive mouse interactions."
+}

@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chromatic Flow - Professional Fluid Simulation</title>
+    
+    <!-- Dependencies -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <!-- React 18 UMD (Most stable for direct file:// access) -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel for browser-side TSX/TS compilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #010101;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+        canvas {
+            display: block;
+            touch-action: none;
+        }
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        #root {
+            width: 100vw;
+            height: 100vh;
+        }
+        /* Loading Overlay */
+        #loader {
+            position: fixed;
+            inset: 0;
+            background: #000;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            z-index: 9999;
+            transition: opacity 0.5s ease;
+        }
+    </style>
+<script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@^19.2.3",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
+    "react/": "https://esm.sh/react@^19.2.3/",
+    "vite": "https://esm.sh/vite@^7.3.0"
+  }
+}
+</script>
+<link rel="stylesheet" href="/index.css">
+</head>
+<body>
+    <div id="loader">
+        <div class="w-12 h-12 border-4 border-indigo-500/20 border-t-indigo-500 rounded-full animate-spin mb-4"></div>
+        <div class="text-white/40 text-[10px] uppercase tracking-[0.3em] font-bold">Initialising Flow Engine</div>
+    </div>
+
+    <div id="root"></div>
+
+    <script type="text/babel" data-presets="react,typescript">
+        const { useState, useRef, useEffect, useCallback, useMemo } = React;
+
+        // --- PHYSICS ENGINE (FluidSolver) ---
+        class FluidSolver {
+            constructor(size, diffusion, viscosity, dt) {
+                this.size = size;
+                this.dt = dt;
+                this.diff = diffusion;
+                this.visc = viscosity;
+
+                const numCells = size * size;
+                this.Vx = new Float32Array(numCells);
+                this.Vy = new Float32Array(numCells);
+                this.Vx0 = new Float32Array(numCells);
+                this.Vy0 = new Float32Array(numCells);
+
+                this.densityR = new Float32Array(numCells);
+                this.densityG = new Float32Array(numCells);
+                this.densityB = new Float32Array(numCells);
+                this.sR = new Float32Array(numCells);
+                this.sG = new Float32Array(numCells);
+                this.sB = new Float32Array(numCells);
+            }
+
+            IX(x, y) {
+                if (x < 0) x = 0; else if (x >= this.size) x = this.size - 1;
+                if (y < 0) y = 0; else if (y >= this.size) y = this.size - 1;
+                return x + y * this.size;
+            }
+
+            addDensity(x, y, amount, r, g, b) {
+                const idx = this.IX(x, y);
+                this.densityR[idx] += amount * r;
+                this.densityG[idx] += amount * g;
+                this.densityB[idx] += amount * b;
+            }
+
+            addVelocity(x, y, amountX, amountY) {
+                const idx = this.IX(x, y);
+                this.Vx[idx] += amountX;
+                this.Vy[idx] += amountY;
+            }
+
+            step(iterations, fadeSpeed) {
+                const { visc, diff, dt, Vx, Vy, Vx0, Vy0, densityR, densityG, densityB, sR, sG, sB } = this;
+
+                this.diffuse(1, Vx0, Vx, visc, dt, iterations);
+                this.diffuse(2, Vy0, Vy, visc, dt, iterations);
+                this.project(Vx0, Vy0, Vx, Vy, iterations);
+                this.advect(1, Vx, Vx0, Vx0, Vy0, dt);
+                this.advect(2, Vy, Vy0, Vx0, Vy0, dt);
+                this.project(Vx, Vy, Vx0, Vy0, iterations);
+
+                this.diffuse(0, sR, densityR, diff, dt, iterations);
+                this.advect(0, densityR, sR, Vx, Vy, dt);
+                this.diffuse(0, sG, densityG, diff, dt, iterations);
+                this.advect(0, densityG, sG, Vx, Vy, dt);
+                this.diffuse(0, sB, densityB, diff, dt, iterations);
+                this.advect(0, densityB, sB, Vx, Vy, dt);
+
+                for (let i = 0; i < densityR.length; i++) {
+                    densityR[i] *= fadeSpeed;
+                    densityG[i] *= fadeSpeed;
+                    densityB[i] *= fadeSpeed;
+                }
+            }
+
+            diffuse(b, x, x0, diff, dt, iter) {
+                const a = dt * diff * (this.size - 2) * (this.size - 2);
+                this.lin_solve(b, x, x0, a, 1 + 6 * a, iter);
+            }
+
+            lin_solve(b, x, x0, a, c, iter) {
+                const cRecip = 1.0 / c;
+                const N = this.size;
+                for (let k = 0; k < iter; k++) {
+                    for (let j = 1; j < N - 1; j++) {
+                        const row = j * N;
+                        for (let i = 1; i < N - 1; i++) {
+                            const idx = row + i;
+                            x[idx] = (x0[idx] + a * (x[idx + 1] + x[idx - 1] + x[idx + N] + x[idx - N])) * cRecip;
+                        }
+                    }
+                    this.set_bnd(b, x);
+                }
+            }
+
+            project(velocX, velocY, p, div, iter) {
+                const N = this.size;
+                const h = 1.0 / N;
+                for (let j = 1; j < N - 1; j++) {
+                    const row = j * N;
+                    for (let i = 1; i < N - 1; i++) {
+                        const idx = row + i;
+                        div[idx] = -0.5 * h * (velocX[idx + 1] - velocX[idx - 1] + velocY[idx + N] - velocY[idx - N]);
+                        p[idx] = 0;
+                    }
+                }
+                this.set_bnd(0, div); this.set_bnd(0, p);
+                this.lin_solve(0, p, div, 1, 4, iter);
+
+                for (let j = 1; j < N - 1; j++) {
+                    const row = j * N;
+                    for (let i = 1; i < N - 1; i++) {
+                        const idx = row + i;
+                        velocX[idx] -= 0.5 * (p[idx + 1] - p[idx - 1]) * N;
+                        velocY[idx] -= 0.5 * (p[idx + N] - p[idx - N]) * N;
+                    }
+                }
+                this.set_bnd(1, velocX); this.set_bnd(2, velocY);
+            }
+
+            advect(b, d, d0, velocX, velocY, dt) {
+                const N = this.size;
+                const dt0 = dt * (N - 2);
+                for (let j = 1; j < N - 1; j++) {
+                    const row = j * N;
+                    for (let i = 1; i < N - 1; i++) {
+                        const idx = row + i;
+                        let x = i - dt0 * velocX[idx];
+                        let y = j - dt0 * velocY[idx];
+                        if (x < 0.5) x = 0.5; if (x > N - 1.5) x = N - 1.5;
+                        if (y < 0.5) y = 0.5; if (y > N - 1.5) y = N - 1.5;
+                        const i0 = x | 0; const i1 = i0 + 1;
+                        const j0 = y | 0; const j1 = j0 + 1;
+                        const s1 = x - i0; const s0 = 1.0 - s1;
+                        const t1 = y - j0; const t0 = 1.0 - t1;
+                        d[idx] = s0 * (t0 * d0[i0 + j0 * N] + t1 * d0[i0 + j1 * N]) +
+                                 s1 * (t0 * d0[i1 + j0 * N] + t1 * d0[i1 + j1 * N]);
+                    }
+                }
+                this.set_bnd(b, d);
+            }
+
+            set_bnd(b, x) {
+                const N = this.size;
+                for (let i = 1; i < N - 1; i++) {
+                    x[i] = b === 2 ? -x[i + N] : x[i + N];
+                    x[i + (N - 1) * N] = b === 2 ? -x[i + (N - 2) * N] : x[i + (N - 2) * N];
+                }
+                for (let j = 1; j < N - 1; j++) {
+                    x[j * N] = b === 1 ? -x[1 + j * N] : x[1 + j * N];
+                    x[(N - 1) + j * N] = b === 1 ? -x[(N - 2) + j * N] : x[(N - 2) + j * N];
+                }
+                x[0] = 0.5 * (x[1] + x[N]);
+                x[(N - 1) * N] = 0.5 * (x[1 + (N - 1) * N] + x[(N - 2) * N]);
+                x[N - 1] = 0.5 * (x[N - 2] + x[2 * N - 1]);
+                x[N * N - 1] = 0.5 * (x[N * N - 2] + x[N * N - N - 1]);
+            }
+
+            reset() {
+                this.densityR.fill(0); this.densityG.fill(0); this.densityB.fill(0);
+                this.Vx.fill(0); this.Vy.fill(0);
+            }
+        }
+
+        // --- REACT APPLICATION ---
+        const App = () => {
+            const canvasRef = useRef(null);
+            const solverRef = useRef(null);
+            const offscreenCanvasRef = useRef(null);
+            const [config, setConfig] = useState({
+                iterations: 10, resolution: 128, splatRadius: 1.8,
+                splatStrength: 150, colorSpeed: 0.05, fadeSpeed: 0.95,
+                visc: 0.00001, diff: 0.00001, dt: 0.15
+            });
+            const [showControls, setShowControls] = useState(false);
+            const mouse = useRef({ x: 0, y: 0, px: 0, py: 0, down: false });
+            const hue = useRef(0);
+
+            useEffect(() => {
+                document.getElementById('loader').style.opacity = '0';
+                setTimeout(() => document.getElementById('loader').style.display = 'none', 500);
+
+                const solver = new FluidSolver(config.resolution, config.diff, config.visc, config.dt);
+                solverRef.current = solver;
+                
+                offscreenCanvasRef.current = document.createElement('canvas');
+                offscreenCanvasRef.current.width = config.resolution;
+                offscreenCanvasRef.current.height = config.resolution;
+
+                const handleResize = () => {
+                    if (canvasRef.current) {
+                        canvasRef.current.width = window.innerWidth;
+                        canvasRef.current.height = window.innerHeight;
+                    }
+                };
+                window.addEventListener('resize', handleResize);
+                handleResize();
+
+                let req;
+                const loop = () => {
+                    render();
+                    req = requestAnimationFrame(loop);
+                };
+                req = requestAnimationFrame(loop);
+
+                return () => {
+                    cancelAnimationFrame(req);
+                    window.removeEventListener('resize', handleResize);
+                };
+            }, [config.resolution]);
+
+            const hslToRgb = (h, s, l) => {
+                const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+                const p = 2 * l - q;
+                const hue2rgb = (t) => {
+                    if (t < 0) t += 1; if (t > 1) t -= 1;
+                    if (t < 1/6) return p + (q - p) * 6 * t;
+                    if (t < 1/2) return q;
+                    if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+                    return p;
+                };
+                return [hue2rgb(h + 1/3), hue2rgb(h), hue2rgb(h - 1/3)];
+            };
+
+            const render = () => {
+                if (!canvasRef.current || !solverRef.current) return;
+                const ctx = canvasRef.current.getContext('2d');
+                const solver = solverRef.current;
+                const N = solver.size;
+                const { x, y, px, py, down } = mouse.current;
+                const scaleX = window.innerWidth / N;
+                const scaleY = window.innerHeight / N;
+
+                // Physics logic
+                const gx = Math.floor(x / scaleX);
+                const gy = Math.floor(y / scaleY);
+                const gpx = Math.floor(px / scaleX);
+                const gpy = Math.floor(py / scaleY);
+                const dx = (gx - gpx) * 5;
+                const dy = (gy - gpy) * 5;
+
+                hue.current = (hue.current + config.colorSpeed * 0.1) % 1;
+
+                if (Math.abs(dx) > 0.1 || Math.abs(dy) > 0.1 || down) {
+                    const [r, g, b] = hslToRgb(hue.current, 1, 0.5);
+                    const rad = down ? config.splatRadius * 3 : config.splatRadius;
+                    const rCeil = Math.ceil(rad);
+                    for (let i = -rCeil; i <= rCeil; i++) {
+                        for (let j = -rCeil; j <= rCeil; j++) {
+                            if (i*i + j*j <= rad*rad) {
+                                const w = 1.0 - Math.sqrt(i*i + j*j) / rad;
+                                solver.addDensity(gx + i, gy + j, config.splatStrength * w, r, g, b);
+                                solver.addVelocity(gx + i, gy + j, dx * w, dy * w);
+                            }
+                        }
+                    }
+                }
+
+                solver.visc = config.visc;
+                solver.diff = config.diff;
+                solver.step(config.iterations, config.fadeSpeed);
+
+                // Drawing logic
+                const offCtx = offscreenCanvasRef.current.getContext('2d');
+                const imgData = offCtx.createImageData(N, N);
+                const data = imgData.data;
+                for (let i = 0; i < N * N; i++) {
+                    const p = i << 2;
+                    data[p] = Math.min(255, solver.densityR[i] * 510);
+                    data[p+1] = Math.min(255, solver.densityG[i] * 510);
+                    data[p+2] = Math.min(255, solver.densityB[i] * 510);
+                    data[p+3] = 255;
+                }
+                offCtx.putImageData(imgData, 0, 0);
+                ctx.drawImage(offscreenCanvasRef.current, 0, 0, window.innerWidth, window.innerHeight);
+
+                mouse.current.px = x;
+                mouse.current.py = y;
+            };
+
+            const ControlRow = ({ label, value, min, max, step, onChange, color }) => (
+                <div className="mb-4">
+                    <div className="flex justify-between text-[10px] font-bold uppercase tracking-widest mb-1 opacity-60">
+                        <span>{label}</span>
+                        <span className={color}>{typeof value === 'number' && value < 1 && value > 0 ? value.toFixed(4) : value}</span>
+                    </div>
+                    <input 
+                        type="range" min={min} max={max} step={step} value={value}
+                        onChange={(e) => onChange(parseFloat(e.target.value))}
+                        className={`w-full h-1 bg-white/10 rounded-full appearance-none cursor-pointer accent-current ${color}`}
+                    />
+                </div>
+            );
+
+            return (
+                <div className="relative w-full h-full bg-black select-none overflow-hidden">
+                    <canvas 
+                        ref={canvasRef}
+                        onMouseMove={e => { mouse.current.x = e.clientX; mouse.current.y = e.clientY; }}
+                        onMouseDown={() => mouse.current.down = true}
+                        onMouseUp={() => mouse.current.down = false}
+                        onTouchMove={e => { mouse.current.x = e.touches[0].clientX; mouse.current.y = e.touches[0].clientY; }}
+                    />
+
+                    <div className="absolute top-8 left-8 pointer-events-none">
+                        <h1 className="text-white text-3xl font-black tracking-tighter italic">CHROMATIC<span className="text-indigo-500">FLOW</span></h1>
+                        <p className="text-white/30 text-[9px] font-bold uppercase tracking-[0.4em] mt-1">Navier-Stokes Solver v3.0</p>
+                    </div>
+
+                    <div className="absolute bottom-8 right-8 flex gap-3">
+                        <button 
+                            onClick={() => setShowControls(!showControls)}
+                            className={`p-4 rounded-2xl backdrop-blur-2xl border border-white/10 transition-all ${showControls ? 'bg-indigo-500 text-white shadow-[0_0_30px_rgba(99,102,241,0.5)]' : 'bg-white/5 text-white/50 hover:bg-white/10'}`}
+                        >
+                            <i className={`fas ${showControls ? 'fa-times' : 'fa-sliders-h'}`}></i>
+                        </button>
+                        <button 
+                            onClick={() => solverRef.current.reset()}
+                            className="p-4 rounded-2xl bg-white/5 backdrop-blur-2xl border border-white/10 text-white/50 hover:bg-red-500/20 hover:text-red-400 transition-all"
+                        >
+                            <i className="fas fa-sync-alt"></i>
+                        </button>
+                    </div>
+
+                    {showControls && (
+                        <div className="absolute top-8 right-8 w-72 bg-black/80 backdrop-blur-3xl border border-white/10 p-6 rounded-3xl text-white animate-in slide-in-from-right-8 fade-in duration-300 shadow-2xl max-h-[70vh] overflow-y-auto no-scrollbar">
+                            <h2 className="text-xs font-black uppercase tracking-widest mb-6 text-indigo-400">Simulation Settings</h2>
+                            
+                            <ControlRow label="Grid Resolution" value={config.resolution} min={64} max={256} step={32} color="text-blue-400" onChange={v => setConfig({...config, resolution: v})} />
+                            <ControlRow label="Precision" value={config.iterations} min={4} max={40} step={2} color="text-indigo-400" onChange={v => setConfig({...config, iterations: v})} />
+                            <ControlRow label="Persistence" value={config.fadeSpeed} min={0.9} max={0.995} step={0.005} color="text-purple-400" onChange={v => setConfig({...config, fadeSpeed: v})} />
+                            <ControlRow label="Brush Size" value={config.splatRadius} min={0.5} max={10} step={0.5} color="text-pink-400" onChange={v => setConfig({...config, splatRadius: v})} />
+                            <ControlRow label="Power" value={config.splatStrength} min={10} max={500} step={10} color="text-orange-400" onChange={v => setConfig({...config, splatStrength: v})} />
+                            <ControlRow label="Color Speed" value={config.colorSpeed} min={0.01} max={0.5} step={0.01} color="text-teal-400" onChange={v => setConfig({...config, colorSpeed: v})} />
+                        </div>
+                    )}
+
+                    <div className="absolute inset-0 pointer-events-none shadow-[inset_0_0_150px_rgba(0,0,0,0.8)]"></div>
+                    <div 
+                        className="fixed w-4 h-4 border border-white/40 rounded-full pointer-events-none mix-blend-difference"
+                        style={{ left: mouse.current.x, top: mouse.current.y, transform: 'translate(-50%, -50%) scale(' + (mouse.current.down ? 3 : 1) + ')', transition: 'transform 0.1s ease-out' }}
+                    ></div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+<script type="module" src="/index.tsx"></script>
+</body>
+</html>
